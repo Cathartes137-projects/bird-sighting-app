@@ -1,65 +1,45 @@
-// db/database.js - Conexión, esquema y utilidades de SQLite
-// Encapsula el acceso a la base de datos de avistamientos de aves y expone
-// funciones basadas en promesas para que el servidor no dependa de callbacks.
+// db/database.js - Cliente de Supabase y operaciones CRUD de avistamientos
+// Encapsula el acceso a la tabla `avistamientos` (PostgreSQL en Supabase) y
+// expone funciones asíncronas para que el servidor no dependa de callbacks.
+//
+// Requiere las variables de entorno:
+//   SUPABASE_URL  -> URL del proyecto (https://xxxx.supabase.co)
+//   SUPABASE_KEY  -> Clave del proyecto. Al usarse solo en el servidor, se
+//                    recomienda la clave `service_role` (nunca exponerla al navegador).
 
-const sqlite3 = require('sqlite3').verbose();
-const path = require('path');
+const { createClient } = require('@supabase/supabase-js');
 
-const dbPath = path.join(__dirname, 'avistamientos.db');
+const supabaseUrl = process.env.SUPABASE_URL;
+const supabaseKey = process.env.SUPABASE_KEY;
 
-const db = new sqlite3.Database(dbPath, (err) => {
-  if (err) {
-    console.error('Error al abrir la base de datos:', err.message);
-  } else {
-    console.log('Conectado a la base de datos SQLite');
-  }
-});
-
-// Garantiza que la tabla exista antes de ejecutar cualquier consulta.
-const dbReady = new Promise((resolve, reject) => {
-  const sql = `
-    CREATE TABLE IF NOT EXISTS avistamientos (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      titulo TEXT NOT NULL,
-      especie TEXT NOT NULL,
-      ubicacion TEXT NOT NULL,
-      fecha TEXT NOT NULL,
-      descripcion TEXT,
-      imagen_url TEXT NOT NULL,
-      observador_nombre TEXT DEFAULT 'Anónimo',
-      creado_en DATETIME DEFAULT CURRENT_TIMESTAMP
-    )
-  `;
-
-  db.run(sql, (err) => {
-    if (err) {
-      console.error('Error al crear la tabla avistamientos:', err.message);
-      reject(err);
-      return;
-    }
-    resolve();
-  });
-});
-
-// Devuelve todos los avistamientos, del más reciente al más antiguo.
-function obtenerAvistamientos() {
-  return dbReady.then(
-    () =>
-      new Promise((resolve, reject) => {
-        const sql = 'SELECT * FROM avistamientos ORDER BY fecha DESC, id DESC';
-        db.all(sql, [], (err, rows) => {
-          if (err) {
-            reject(err);
-            return;
-          }
-          resolve(rows);
-        });
-      })
+if (!supabaseUrl || !supabaseKey) {
+  throw new Error(
+    'Faltan las variables de entorno SUPABASE_URL y SUPABASE_KEY. ' +
+      'Configúrelas en Vercel (Project Settings > Environment Variables) o en un archivo .env local.'
   );
 }
 
+// Cliente único compartido por toda la aplicación (base de datos y Storage).
+const supabase = createClient(supabaseUrl, supabaseKey);
+
+const TABLA = 'avistamientos';
+
+// Devuelve todos los avistamientos, del más reciente al más antiguo.
+async function obtenerAvistamientos() {
+  const { data, error } = await supabase
+    .from(TABLA)
+    .select('*')
+    .order('creado_en', { ascending: false });
+
+  if (error) {
+    throw new Error(`Supabase (select ${TABLA}): ${error.message}`);
+  }
+
+  return data ?? [];
+}
+
 // Inserta un avistamiento y devuelve el registro recién creado.
-function guardarAvistamiento(datos) {
+async function guardarAvistamiento(datos) {
   const {
     titulo,
     especie,
@@ -75,59 +55,48 @@ function guardarAvistamiento(datos) {
       ? String(observador_nombre).trim()
       : 'Anónimo';
 
-  const sql = `
-    INSERT INTO avistamientos
-      (titulo, especie, ubicacion, fecha, descripcion, imagen_url, observador_nombre)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
-  `;
+  const { data, error } = await supabase
+    .from(TABLA)
+    .insert([
+      {
+        titulo,
+        especie,
+        ubicacion,
+        fecha,
+        descripcion,
+        imagen_url,
+        observador_nombre: observador
+      }
+    ])
+    .select();
 
-  return dbReady.then(
-    () =>
-      new Promise((resolve, reject) => {
-        db.run(
-          sql,
-          [titulo, especie, ubicacion, fecha, descripcion, imagen_url, observador],
-          function (err) {
-            if (err) {
-              reject(err);
-              return;
-            }
+  if (error) {
+    throw new Error(`Supabase (insert ${TABLA}): ${error.message}`);
+  }
 
-            db.get(
-              'SELECT * FROM avistamientos WHERE id = ?',
-              [this.lastID],
-              (selectErr, row) => {
-                if (selectErr) {
-                  reject(selectErr);
-                  return;
-                }
-                resolve(row);
-              }
-            );
-          }
-        );
-      })
-  );
+  // `.select()` devuelve el registro insertado como primer elemento del arreglo.
+  return data[0];
 }
 
 // Elimina un avistamiento por id. Devuelve true si existía y fue eliminado.
-function eliminarAvistamiento(id) {
-  return dbReady.then(
-    () =>
-      new Promise((resolve, reject) => {
-        db.run('DELETE FROM avistamientos WHERE id = ?', [id], function (err) {
-          if (err) {
-            reject(err);
-            return;
-          }
-          resolve(this.changes > 0);
-        });
-      })
-  );
+async function eliminarAvistamiento(id) {
+  // `.select()` permite saber cuántas filas fueron borradas (PostgREST no
+  // devuelve un contador en los DELETE) y así conservar el 404 de la API.
+  const { data, error } = await supabase
+    .from(TABLA)
+    .delete()
+    .eq('id', id)
+    .select();
+
+  if (error) {
+    throw new Error(`Supabase (delete ${TABLA}): ${error.message}`);
+  }
+
+  return Array.isArray(data) && data.length > 0;
 }
 
 module.exports = {
-  db,
+  supabase,
   obtenerAvistamientos,
   guardarAvistamiento,
   eliminarAvistamiento

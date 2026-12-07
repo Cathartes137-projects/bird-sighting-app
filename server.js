@@ -1,13 +1,16 @@
 // server.js - Servidor Express y API REST para la aplicación de avistamiento de aves
-// Expone los endpoints para listar, crear y eliminar avistamientos, y sirve
-// las imágenes subidas desde la carpeta uploads/.
+// Expone los endpoints para listar, crear y eliminar avistamientos. Las fotos se
+// reciben en memoria (Multer), se suben a Supabase Storage y los datos se guardan
+// en PostgreSQL (Supabase). Exporta la app para Vercel Serverless y, al ejecutarse
+// con `npm start`, levanta un servidor local.
 
 const express = require('express');
 const cors = require('cors');
 const path = require('path');
-const fs = require('fs');
+const crypto = require('crypto');
 const multer = require('multer');
 const {
+  supabase,
   obtenerAvistamientos,
   guardarAvistamiento,
   eliminarAvistamiento
@@ -17,10 +20,9 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 
 const publicDir = path.join(__dirname, 'public');
-const uploadsDir = path.join(__dirname, 'uploads');
 
-// Asegura que la carpeta de subidas exista antes de recibir archivos.
-fs.mkdirSync(uploadsDir, { recursive: true });
+// Bucket público de Supabase Storage donde se guardan las fotografías.
+const BUCKET_FOTOS = 'avistamientos-fotos';
 
 // Middleware
 app.use(cors());
@@ -29,23 +31,20 @@ app.use(express.urlencoded({ extended: true }));
 
 // Archivos estáticos
 app.use(express.static(publicDir));
-app.use('/uploads', express.static(uploadsDir));
 
-// Configuración de Multer para las imágenes subidas
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => {
-    cb(null, uploadsDir);
-  },
-  filename: (req, file, cb) => {
-    cb(null, Date.now() + path.extname(file.originalname));
-  }
-});
+// Configuración de Multer para las imágenes subidas: se usa memoria en lugar de
+// disco porque Vercel Serverless ofrece un sistema de archivos de solo lectura.
+const storage = multer.memoryStorage();
+
+// Vercel Serverless limita el cuerpo de la petición a 4.5 MB; se deja margen
+// para el resto de campos del formulario multipart.
+const LIMITE_IMAGEN_MB = 4;
 
 const TIPOS_IMAGEN_PERMITIDOS = ['image/jpeg', 'image/png', 'image/webp'];
 
 const upload = multer({
   storage,
-  limits: { fileSize: 5 * 1024 * 1024 },
+  limits: { fileSize: LIMITE_IMAGEN_MB * 1024 * 1024 },
   fileFilter: (req, file, cb) => {
     if (TIPOS_IMAGEN_PERMITIDOS.includes(file.mimetype)) {
       cb(null, true);
@@ -60,10 +59,24 @@ const upload = multer({
   }
 });
 
-// Elimina un archivo subido cuando la petición no puede completarse.
-function eliminarArchivoSubido(file) {
-  if (!file || !file.path) return;
-  fs.unlink(file.path, () => {});
+// Genera un nombre único para el objeto de Storage (evita colisiones entre
+// instancias serverless concurrentes) conservando la extensión original.
+function generarNombreArchivo(file) {
+  return `${Date.now()}-${crypto.randomUUID()}${path.extname(file.originalname)}`;
+}
+
+// Elimina la foto de Storage cuando el registro no pudo guardarse en la base de
+// datos, para no dejar archivos huérfanos. Es una limpieza de mejor esfuerzo.
+async function eliminarFotoStorage(nombreArchivo) {
+  if (!nombreArchivo) return;
+
+  const { error } = await supabase.storage
+    .from(BUCKET_FOTOS)
+    .remove([nombreArchivo]);
+
+  if (error) {
+    console.error('Error al eliminar la foto de Storage:', error.message);
+  }
 }
 
 // GET /api/avistamientos - Lista todos los avistamientos (más reciente primero)
@@ -94,28 +107,48 @@ app.post('/api/avistamientos', upload.single('imagen'), async (req, res) => {
   if (!ubicacion || !String(ubicacion).trim()) camposFaltantes.push('ubicacion');
   if (!fecha || !String(fecha).trim()) camposFaltantes.push('fecha');
 
+  // Se valida antes de subir la imagen para no almacenar fotos de peticiones inválidas.
   if (camposFaltantes.length > 0) {
-    eliminarArchivoSubido(req.file);
     return res.status(400).json({
       error: `Faltan campos obligatorios: ${camposFaltantes.join(', ')}`
     });
   }
 
+  const nombreArchivo = generarNombreArchivo(req.file);
+
   try {
+    // 1. Subir el buffer de la imagen a Supabase Storage
+    const { error: errorStorage } = await supabase.storage
+      .from(BUCKET_FOTOS)
+      .upload(nombreArchivo, req.file.buffer, {
+        contentType: req.file.mimetype
+      });
+
+    if (errorStorage) {
+      throw new Error(`Supabase Storage (upload): ${errorStorage.message}`);
+    }
+
+    // 2. Obtener la URL pública de la foto subida
+    const { data: datosUrl } = supabase.storage
+      .from(BUCKET_FOTOS)
+      .getPublicUrl(nombreArchivo);
+    const publicUrl = datosUrl.publicUrl;
+
+    // 3. Guardar el registro en PostgreSQL con la URL pública de la foto
     const avistamiento = await guardarAvistamiento({
       titulo: String(titulo).trim(),
       especie: String(especie).trim(),
       ubicacion: String(ubicacion).trim(),
       fecha: String(fecha).trim(),
       descripcion: descripcion ? String(descripcion).trim() : null,
-      imagen_url: `/uploads/${req.file.filename}`,
+      imagen_url: publicUrl,
       observador_nombre
     });
 
     res.status(201).json(avistamiento);
   } catch (error) {
     console.error('Error al guardar avistamiento:', error.message);
-    eliminarArchivoSubido(req.file);
+    await eliminarFotoStorage(nombreArchivo);
     res.status(500).json({ error: 'Error al guardar el avistamiento' });
   }
 });
@@ -147,7 +180,7 @@ app.use((err, req, res, next) => {
   if (err instanceof multer.MulterError) {
     const mensaje =
       err.code === 'LIMIT_FILE_SIZE'
-        ? 'La imagen no puede superar los 5 MB.'
+        ? `La imagen no puede superar los ${LIMITE_IMAGEN_MB} MB.`
         : err.message;
     return res.status(400).json({ error: mensaje });
   }
@@ -162,9 +195,12 @@ app.use((err, req, res, next) => {
   next();
 });
 
-// Inicio del servidor
-app.listen(PORT, () => {
-  console.log(`Servidor corriendo en http://localhost:${PORT}`);
-});
-
+// Inicio del servidor local. En Vercel Serverless solo se exporta la app
+// (el archivo se importa como módulo, por lo que `require.main` no es este archivo).
 module.exports = app;
+
+if (require.main === module) {
+  app.listen(PORT, () => {
+    console.log(`Servidor corriendo en http://localhost:${PORT}`);
+  });
+}
